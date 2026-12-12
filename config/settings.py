@@ -1,5 +1,6 @@
 import logging
 import re
+from pathlib import Path
 from zoneinfo import ZoneInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, ValidationError, computed_field, field_validator, model_validator
@@ -20,6 +21,9 @@ def _normalize_panel_tag(value: str, field_name: str) -> str:
 
 class Settings(BaseSettings):
     BOT_TOKEN: str
+    SANDBOX_MODE: bool = False
+    SANDBOX_TELEGRAM_ID: Optional[int] = Field(default=None, gt=0)
+    SANDBOX_PANEL_USER_ID: Optional[int] = Field(default=None, gt=0)
     TELEGRAM_PROXY_URL: Optional[str] = None
     ADMIN_IDS_STR: str = Field(
         default="",
@@ -779,8 +783,32 @@ class Settings(BaseSettings):
         description="How long a discount promo reservation is kept before user payment",
     )
 
+    @model_validator(mode="after")
+    def configure_sandbox(self):
+        if not self.SANDBOX_MODE:
+            if self.SANDBOX_TELEGRAM_ID or self.SANDBOX_PANEL_USER_ID:
+                raise ValueError("Sandbox IDs require SANDBOX_MODE=True")
+            return self
+        if not self.SANDBOX_TELEGRAM_ID or not self.SANDBOX_PANEL_USER_ID:
+            raise ValueError("Sandbox requires SANDBOX_TELEGRAM_ID and SANDBOX_PANEL_USER_ID")
+        if not self.TELEGRAM_WEBHOOK_SECRET:
+            raise ValueError("Sandbox requires TELEGRAM_WEBHOOK_SECRET")
+        if self.YOOKASSA_ENABLED and not (self.YOOKASSA_SECRET_KEY or "").startswith("test_"):
+            raise ValueError("Sandbox requires a YooKassa test key")
+
+        # Do not inherit production recipients, receipts or other payment providers.
+        self.ADMIN_IDS_STR = ""
+        self.LOG_CHAT_ID = self.LOG_THREAD_ID = None
+        self.LKNPD_INN = self.LKNPD_PASSWORD = None
+        self.STARS_ENABLED = self.CRYPTOPAY_ENABLED = False
+        self.CRYPTOPAY_TOKEN = None
+        self.FREEKASSA_ENABLED = self.PLATEGA_ENABLED = self.SEVERPAY_ENABLED = False
+        self.REFERRAL_ENABLED = self.REQUIRED_CHANNEL_SUBSCRIBE_TO_USE = False
+        return self
+
     model_config = SettingsConfigDict(env_file='.env',
                                       env_file_encoding='utf-8',
+                                      hide_input_in_errors=True,
                                       extra='ignore',
                                       populate_by_name=True)
 
@@ -792,8 +820,9 @@ def get_settings() -> Settings:
     global _settings_instance
     if _settings_instance is None:
         try:
-            _settings_instance = Settings()
-            if not _settings_instance.ADMIN_IDS:
+            secrets = Path("/run/secrets")
+            _settings_instance = Settings(_secrets_dir=secrets if secrets.is_dir() else None)
+            if not _settings_instance.SANDBOX_MODE and not _settings_instance.ADMIN_IDS:
                 logging.warning(
                     "CRITICAL: ADMIN_IDS not set or contains no valid integer IDs in .env. "
                     "Admin functionality will be restricted.")

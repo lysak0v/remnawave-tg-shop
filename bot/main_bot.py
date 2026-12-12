@@ -152,6 +152,9 @@ async def on_startup_configured(dispatcher: Dispatcher):
         )
 
     # Automatic sync on startup
+    if settings.SANDBOX_MODE:
+        logging.info("STARTUP: Sandbox ready, skipping panel sync.")
+        return
     try:
         logging.info("STARTUP: Running automatic panel sync...")
         

@@ -214,6 +214,45 @@
 
     > 💡 Если включена проверка подписки (`REQUIRED_CHANNEL_SUBSCRIBE_TO_USE=true`), добавьте бота администратором в канал из `REQUIRED_CHANNEL_ID`. Пользователь увидит кнопку «Проверить подписку», и после успешного подтверждения доступ продолжится.
 
+### Тестовый бот для одного пользователя
+
+Для стенда используйте отдельный токен Telegram, отдельную пустую БД и отдельный
+`WEBHOOK_BASE_URL`. В Remnawave заранее создайте тестовую запись с Telegram ID
+тестера. Укажите её числовой `id`, а не UUID. Покупки на стенде **меняют срок
+действия этой записи**. Не указывайте аккаунт действующего клиента.
+
+```dotenv
+SANDBOX_MODE=True
+SANDBOX_TELEGRAM_ID=123456789
+SANDBOX_PANEL_USER_ID=123
+YOOKASSA_ENABLED=True
+YOOKASSA_AUTOPAYMENTS_ENABLED=True
+YOOKASSA_AUTOPAYMENTS_REQUIRE_CARD_BINDING=False
+```
+
+Задайте собственный `TELEGRAM_WEBHOOK_SECRET`, `PANEL_API_URL`, `PANEL_API_KEY`,
+`YOOKASSA_DEFAULT_RECEIPT_EMAIL`, ID и ключ (`test_…`) тестового магазина.
+Для ЮKassa направьте события `payment.succeeded`, `payment.canceled` и
+`payment.waiting_for_capture` на `/webhook/yookassa` стенда.
+
+Бот принимает только личные сообщения и нажатия кнопок тестера. Массовая
+синхронизация, админка, служебные рассылки, «Мой налог» и другие провайдеры
+выключены. Вебхук панели остаётся у основного бота: стенд позволяет проверить
+привязку карты и переключатель автопродления, но не запускает списание по таймеру
+панели. Ограничения действуют в приложении, а не на сам API-ключ Remnawave.
+
+Для `docker-compose-sandbox.yml` задайте `SANDBOX_VERSION` (тег образа без `v`),
+оба ID, базовый URL, ID магазина, email и цены. Укажите `SANDBOX_SECRETS_DIR` —
+каталог вне репозитория, в котором хранилище секретов предоставляет файлы
+`BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `PANEL_API_KEY`, `YOOKASSA_SECRET_KEY`,
+`POSTGRES_PASSWORD` (для пароля БД используйте случайную hex-строку).
+Прокси должен снимать префикс стенда, например `/sandbox`, перед передачей
+`/webhook/telegram` и `/webhook/yookassa` сервису `tg-shop-test:8080`.
+Проверьте `docker compose -f docker-compose-sandbox.yml config -q`, затем
+`docker compose -f docker-compose-sandbox.yml up -d --wait`. Для отката
+уберите маршруты стенда и выполните `docker compose -f docker-compose-sandbox.yml down`
+без `-v`, чтобы сохранить тестовую БД.
+
 ### Миграции БД (Alembic)
 
 - При запуске `python main.py` миграции применяются автоматически до `head`.
