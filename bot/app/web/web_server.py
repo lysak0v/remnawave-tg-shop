@@ -61,31 +61,6 @@ async def build_and_start_web_app(
         )
 
     from bot.handlers.user.payment import yookassa_webhook_route
-    from bot.services.crypto_pay_service import cryptopay_webhook_route
-    from bot.services.panel_webhook_service import panel_webhook_route
-    from bot.services.freekassa_service import freekassa_webhook_route
-    from bot.services.platega_service import platega_webhook_route
-    from bot.services.severpay_service import severpay_webhook_route
-
-    cp_path = settings.cryptopay_webhook_path
-    if cp_path.startswith("/"):
-        app.router.add_post(cp_path, cryptopay_webhook_route)
-        logging.info("CryptoPay webhook route configured at: [POST] %s", cp_path)
-
-    fk_path = settings.freekassa_webhook_path
-    if fk_path.startswith("/"):
-        app.router.add_post(fk_path, freekassa_webhook_route)
-        logging.info(f"FreeKassa webhook route configured at: [POST] {fk_path}")
-
-    pg_path = settings.platega_webhook_path
-    if pg_path.startswith("/"):
-        app.router.add_post(pg_path, platega_webhook_route)
-        logging.info(f"Platega webhook route configured at: [POST] {pg_path}")
-
-    sp_path = settings.severpay_webhook_path
-    if sp_path.startswith("/"):
-        app.router.add_post(sp_path, severpay_webhook_route)
-        logging.info(f"SeverPay webhook route configured at: [POST] {sp_path}")
 
     # YooKassa webhook (register only when base URL present and path configured)
     yk_path = settings.yookassa_webhook_path
@@ -93,10 +68,23 @@ async def build_and_start_web_app(
         app.router.add_post(yk_path, yookassa_webhook_route)
         logging.info(f"YooKassa webhook route configured at: [POST] {yk_path}")
 
-    panel_path = settings.panel_webhook_path
-    if panel_path.startswith("/"):
-        app.router.add_post(panel_path, panel_webhook_route)
-        logging.info(f"Panel webhook route configured at: [POST] {panel_path}")
+    if not settings.SANDBOX_MODE:
+        from bot.services.crypto_pay_service import cryptopay_webhook_route
+        from bot.services.panel_webhook_service import panel_webhook_route
+        from bot.services.freekassa_service import freekassa_webhook_route
+        from bot.services.platega_service import platega_webhook_route
+        from bot.services.severpay_service import severpay_webhook_route
+
+        for path, handler in (
+            (settings.cryptopay_webhook_path, cryptopay_webhook_route),
+            (settings.freekassa_webhook_path, freekassa_webhook_route),
+            (settings.platega_webhook_path, platega_webhook_route),
+            (settings.severpay_webhook_path, severpay_webhook_route),
+            (settings.panel_webhook_path, panel_webhook_route),
+        ):
+            if path.startswith("/"):
+                app.router.add_post(path, handler)
+                logging.info("Webhook route configured at: [POST] %s", path)
 
     web_app_runner = web.AppRunner(app)
     await web_app_runner.setup()

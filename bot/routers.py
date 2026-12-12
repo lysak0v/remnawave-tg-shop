@@ -16,6 +16,8 @@ def build_root_router(settings: Settings) -> Router:
 
     # Public routers
     root.include_router(user_router_aggregate)
+    if settings.SANDBOX_MODE:
+        return root
     root.include_router(inline_mode.router)
 
     # Admin routers behind filter

@@ -638,6 +638,11 @@ async def yookassa_webhook_route(request: web.Request):
 
         notification_object = WebhookNotification(event_json)
         payment_data_from_notification = notification_object.object
+        if settings.SANDBOX_MODE:
+            metadata = getattr(payment_data_from_notification, "metadata", None) or {}
+            if (getattr(payment_data_from_notification, "test", None) is not True
+                    or str(metadata.get("user_id")) != str(settings.SANDBOX_TELEGRAM_ID)):
+                return web.Response(status=200, text="outside_sandbox")
 
         logging.info(
             f"YooKassa Webhook Parsed: Event='{notification_object.event}', "

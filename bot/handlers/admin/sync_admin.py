@@ -29,6 +29,8 @@ async def perform_sync(
     Perform panel synchronization and return results
     Returns dict with status, details, and sync statistics
     """
+    if settings.SANDBOX_MODE:
+        return {"status": "disabled", "details": "Sandbox mode"}
     panel_records_checked = 0
     users_found_in_db = 0
     users_updated = 0

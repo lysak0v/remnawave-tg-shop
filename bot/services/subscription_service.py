@@ -1,4 +1,5 @@
 import logging
+import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List, NamedTuple, Tuple
@@ -1181,31 +1182,39 @@ class SubscriptionService:
         self,
         session: AsyncSession,
         sub: Subscription,
+        *,
+        panel_user_id: Optional[int],
+        expires_at: Optional[datetime],
     ) -> bool:
-        """Attempt to charge user using saved payment method. Return True on initiated/handled, False on failure."""
+        """Owns the webhook session. Commit the reservation before any external charge."""
         if getattr(self.settings, "traffic_sale_mode", False):
             logging.info("Auto-renew skipped: traffic sale mode enabled")
             return True
-        if not sub.auto_renew_enabled:
-            return True
         # If autopayments are disabled globally, skip charging attempts
         if not self.settings.yookassa_autopayments_active:
+            return True
+        # A concurrent cancellation or renewal may have changed the row since lookup.
+        await session.refresh(sub, with_for_update=True)
+        if not sub.auto_renew_enabled or not sub.is_active:
+            return False
+        if not expires_at or not panel_user_id or panel_user_id != sub.panel_user_id:
+            logging.warning("Ignoring renewal with missing expiry or mismatched panel user")
+            return False
+        # The panel serializes timestamps with less precision than PostgreSQL.
+        if (expires_at.replace(microsecond=0) != sub.end_date.replace(microsecond=0)
+                or expires_at <= datetime.now(timezone.utc)):
+            logging.info("Ignoring stale expiration event for subscription %s", sub.subscription_id)
             return True
         if sub.provider != "yookassa":
             logging.info("Auto-renew skipped: provider %s does not support auto-renew", sub.provider)
             return True
 
-        from db.dal.user_billing_dal import get_user_default_payment_method
-        default_pm = await get_user_default_payment_method(session, sub.user_id)
+        default_pm = await user_billing_dal.get_user_default_payment_method(session, sub.user_id)
         if not default_pm:
             logging.info(f"Auto-renew skipped: no saved payment method for user {sub.user_id}")
             return False
 
-        try:
-            from .yookassa_service import YooKassaService  # local import to avoid cycles
-            yk: YooKassaService = self.yookassa_service  # type: ignore[attr-defined]
-        except Exception:
-            yk = None  # type: ignore
+        yk = getattr(self, "yookassa_service", None)
         if not yk or not getattr(yk, 'configured', False):
             logging.warning("YooKassa unavailable for auto-renew")
             return False
@@ -1217,46 +1226,43 @@ class SubscriptionService:
             return False
 
         payment_description = f"Auto-renewal for {months} months"
-        payment_record = await payment_dal.create_payment_record(
-            session,
-            {
-                "user_id": sub.user_id,
-                "amount": float(amount),
-                "currency": "RUB",
-                "status": "pending_yookassa",
-                "description": payment_description,
-                "subscription_duration_months": int(months),
-                "provider": "yookassa",
-            },
+        user_id = sub.user_id
+        payment_method_id = default_pm.provider_payment_method_id
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                             f"yookassa:renew:{panel_user_id}:{int(expires_at.timestamp())}"))
+        payment_id = await payment_dal.reserve_renewal(
+            session, key=key, user_id=user_id, amount=amount, months=months,
+            description=payment_description,
         )
+        if payment_id is None:
+            logging.info("Renewal already reserved for this period: %s", key)
+            return True
 
         metadata = {
-            "user_id": str(sub.user_id),
+            "user_id": str(user_id),
             "auto_renew_for_subscription_id": str(sub.subscription_id),
             "subscription_months": str(months),
-            "payment_db_id": str(payment_record.payment_id),
+            "payment_db_id": str(payment_id),
         }
+        # Even if the provider times out, the next delivery must not make another charge.
+        await session.commit()
         resp = await yk.create_payment(
             amount=float(amount),
             currency="RUB",
             description=payment_description,
             metadata=metadata,
-            payment_method_id=default_pm.provider_payment_method_id,
+            payment_method_id=payment_method_id,
+            idempotence_key=key,
             save_payment_method=False,
             capture=True,
         )
         if not resp or resp.get("status") not in {"pending", "waiting_for_capture", "succeeded"}:
-            logging.error(f"Auto-renew create_payment failed: {resp}")
+            logging.error("Auto-renew not confirmed; check payment %s (key %s)", payment_id, key)
             return False
         provider_payment_id = resp.get("id")
         if provider_payment_id:
-            await payment_dal.update_provider_payment_and_status(
-                session,
-                payment_db_id=payment_record.payment_id,
-                provider_payment_id=provider_payment_id,
-                new_status="pending_yookassa",
-            )
-        logging.info(f"Auto-renew initiated for user {sub.user_id} payment_id={resp.get('id')}")
+            await payment_dal.link_renewal_payment(session, payment_id, provider_payment_id)
+        logging.info("Auto-renew initiated for user %s payment_id=%s", user_id, provider_payment_id)
         return True
 
     async def update_last_notification_sent(
