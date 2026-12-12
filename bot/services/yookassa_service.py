@@ -68,7 +68,8 @@ class YooKassaService:
             save_payment_method: bool = False,
             payment_method_id: Optional[str] = None,
             capture: bool = True,
-            bind_only: bool = False) -> Optional[Dict[str, Any]]:
+            bind_only: bool = False,
+            idempotence_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if not self.configured:
             logging.error("YooKassa is not configured. Cannot create payment.")
             return None
@@ -83,6 +84,10 @@ class YooKassaService:
                 "internal_message":
                 "Service settings (Settings object) not initialized."
             }
+
+        if (self.settings.SANDBOX_MODE
+                and str(metadata.get("user_id")) != str(self.settings.SANDBOX_TELEGRAM_ID)):
+            return None
 
         customer_contact_for_receipt = {}
         if receipt_email:
@@ -160,7 +165,7 @@ class YooKassaService:
 
             builder.set_receipt(receipt_data_dict)
 
-            idempotence_key = str(uuid.uuid4())
+            idempotence_key = idempotence_key or str(uuid.uuid4())
             payment_request = builder.build()
             payment_request_payload = dict(payment_request)
 
@@ -243,6 +248,12 @@ class YooKassaService:
                 None, lambda: YooKassaPayment.find_one(payment_id_in_yookassa))
 
             if payment_info_yk:
+                # Check the provider's own record independently of webhook metadata.
+                if self.settings and self.settings.SANDBOX_MODE:
+                    metadata = payment_info_yk.metadata or {}
+                    if (payment_info_yk.test is not True
+                            or str(metadata.get("user_id")) != str(self.settings.SANDBOX_TELEGRAM_ID)):
+                        return None
                 logging.info(
                     f"YooKassa payment info for {payment_id_in_yookassa}: Status={payment_info_yk.status}, Paid={payment_info_yk.paid}"
                 )

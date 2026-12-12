@@ -1,0 +1,72 @@
+name: tg-shop-test
+services:
+  tg-shop-test:
+    image: ghcr.io/lysak0v/remnawave-tg-shop:${SANDBOX_VERSION:?Set the released version}
+    restart: unless-stopped
+    depends_on:
+      tg-shop-test-db:
+        condition: service_healthy
+    networks: [default, remnawave-network]
+    mem_limit: 512m
+    cpus: 1
+    environment:
+      SANDBOX_MODE: "true"
+      SANDBOX_TELEGRAM_ID: ${SANDBOX_TELEGRAM_ID:?}
+      SANDBOX_PANEL_USER_ID: ${SANDBOX_PANEL_USER_ID:?}
+      POSTGRES_HOST: tg-shop-test-db
+      POSTGRES_USER: sandbox
+      POSTGRES_DB: sandbox
+      PANEL_API_URL: http://remnawave:3000/api
+      WEBHOOK_BASE_URL: ${WEBHOOK_BASE_URL:?}
+      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:?}
+      YOOKASSA_DEFAULT_RECEIPT_EMAIL: ${YOOKASSA_DEFAULT_RECEIPT_EMAIL:?}
+      YOOKASSA_AUTOPAYMENTS_ENABLED: "true"
+      YOOKASSA_AUTOPAYMENTS_REQUIRE_CARD_BINDING: "false"
+      RUB_PRICE_1_MONTH: ${RUB_PRICE_1_MONTH:?}
+      RUB_PRICE_3_MONTHS: ${RUB_PRICE_3_MONTHS:?}
+      RUB_PRICE_6_MONTHS: ${RUB_PRICE_6_MONTHS:?}
+      RUB_PRICE_12_MONTHS: ${RUB_PRICE_12_MONTHS:?}
+      LOG_LEVEL: WARNING
+    secrets: [BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, PANEL_API_KEY, YOOKASSA_SECRET_KEY, POSTGRES_PASSWORD]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import http.client as h; c=h.HTTPConnection('127.0.0.1',8080,timeout=3); c.request('OPTIONS','/webhook/telegram'); r=c.getresponse(); assert r.status==405 and 'POST' in r.getheader('Allow','')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 45s
+      retries: 3
+
+  tg-shop-test-db:
+    image: postgres:17.11
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 1
+    environment:
+      POSTGRES_DB: sandbox
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD_FILE: /run/secrets/POSTGRES_PASSWORD
+    secrets: [POSTGRES_PASSWORD]
+    volumes: [sandbox-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sandbox", "-d", "sandbox"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  sandbox-data:
+networks:
+  default:
+    internal: true
+  remnawave-network:
+    external: true
+secrets:
+  BOT_TOKEN:
+    file: ${SANDBOX_SECRETS_DIR:?}/BOT_TOKEN
+  TELEGRAM_WEBHOOK_SECRET:
+    file: ${SANDBOX_SECRETS_DIR:?}/TELEGRAM_WEBHOOK_SECRET
+  PANEL_API_KEY:
+    file: ${SANDBOX_SECRETS_DIR:?}/PANEL_API_KEY
+  YOOKASSA_SECRET_KEY:
+    file: ${SANDBOX_SECRETS_DIR:?}/YOOKASSA_SECRET_KEY
+  POSTGRES_PASSWORD:
+    file: ${SANDBOX_SECRETS_DIR:?}/POSTGRES_PASSWORD

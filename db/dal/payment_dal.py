@@ -1,11 +1,35 @@
 import logging
 from typing import Optional, List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.future import select
 from sqlalchemy import update, func, and_
 from sqlalchemy.orm import selectinload
 
 from db.models import Payment
+
+
+async def reserve_renewal(session: AsyncSession, *, key: str, user_id: int, amount: float,
+                          months: int, description: str) -> Optional[int]:
+    """Only the transaction that inserts the billing period may contact YooKassa."""
+    stmt = (
+        insert(Payment)
+        .values(user_id=user_id, amount=amount, currency="RUB", provider="yookassa",
+                status="pending_yookassa", subscription_duration_months=months,
+                description=description, idempotence_key=key)
+        .on_conflict_do_nothing(index_elements=[Payment.idempotence_key])
+        .returning(Payment.payment_id)
+    )
+    return await session.scalar(stmt)
+
+
+async def link_renewal_payment(session: AsyncSession, payment_id: int, provider_id: str):
+    # The payment webhook can arrive before Payment.create returns. Never reset its status.
+    await session.execute(
+        update(Payment)
+        .where(Payment.payment_id == payment_id, Payment.provider_payment_id.is_(None))
+        .values(provider_payment_id=provider_id)
+    )
 
 
 async def create_payment_record(session: AsyncSession,

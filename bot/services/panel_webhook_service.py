@@ -92,7 +92,10 @@ class PanelWebhookService:
                             sub = await subscription_dal.get_active_subscription_by_user_id(session, user_id)
                             if sub and sub.auto_renew_enabled and sub.provider == 'yookassa':
                                 try:
-                                    ok = await subscription_service.charge_subscription_renewal(session, sub)
+                                    ok = await subscription_service.charge_subscription_renewal(
+                                        session, sub, panel_user_id=user_payload.get("id"),
+                                        expires_at=parse_panel_time(user_payload.get("expireAt")),
+                                    )
                                     # If initiation succeeded, suppress the 24h reminder by returning early
                                     if ok:
                                         await session.commit()

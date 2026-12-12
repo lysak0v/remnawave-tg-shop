@@ -87,6 +87,46 @@ class PanelApiService:
                        endpoint: str,
                        log_full_response: bool = False,
                        **kwargs) -> Optional[Dict[str, Any]]:
+        if not self.settings.SANDBOX_MODE:
+            return await self._send_request(method, endpoint, log_full_response, **kwargs)
+
+        # Never follow a local DB link to another panel account. Even an allowed
+        # write needs a fresh check: the account may have been reassigned.
+        panel_id = self.settings.SANDBOX_PANEL_USER_ID
+        user_path = f"/users/{panel_id}"
+        denied = {"error": True, "status_code": 403, "message": "Outside sandbox scope"}
+        read_user = method == "GET" and endpoint == user_path
+        read_devices = method == "GET" and endpoint == f"/hwid/devices/{panel_id}"
+        payload = kwargs.get("json") or {}
+        update_user = (
+            method == "PATCH" and endpoint == "/users" and payload.get("id") == panel_id
+            and payload.keys() <= {"id", "expireAt", "status", "trafficLimitBytes",
+                                   "trafficLimitStrategy", "description", "tag",
+                                   "activeInternalSquads", "externalSquadUuid"}
+        )
+        if not (read_user or read_devices or update_user):
+            return denied
+
+        result = await self._send_request("GET", user_path, allow_redirects=False)
+        user = (result or {}).get("response") or {}
+        if (not result or result.get("error") or user.get("id") != panel_id
+                or user.get("telegramId") != self.settings.SANDBOX_TELEGRAM_ID):
+            return denied
+        if read_user:
+            return result
+        if read_devices:
+            return await self._send_request("GET", endpoint, allow_redirects=False)
+        # A test purchase may extend the test account, but must not replace its
+        # production squads, traffic limits, description or tags.
+        if "expireAt" not in payload:
+            return denied
+        extension = {"id": panel_id, "expireAt": payload["expireAt"]}
+        if payload.get("status") == "ACTIVE" and user.get("status") != "DISABLED":
+            extension["status"] = "ACTIVE"
+        return await self._send_request("PATCH", "/users", json=extension, allow_redirects=False)
+
+    async def _send_request(self, method: str, endpoint: str, log_full_response: bool = False,
+                            **kwargs) -> Optional[Dict[str, Any]]:
         if not self.base_url:
             logging.error(
                 "Panel API URL (PANEL_API_URL) not configured in settings.")
@@ -311,6 +351,12 @@ class PanelApiService:
         username    -> GET /users/by-username/{username}.
         Returns [] when nothing is found, None on API failure.
         """
+        if self.settings.SANDBOX_MODE:
+            if telegram_id != self.settings.SANDBOX_TELEGRAM_ID or username is not None:
+                return None
+            user = await self.get_user_by_panel_id(self.settings.SANDBOX_PANEL_USER_ID)
+            return [user] if user else None
+
         if telegram_id is not None:
             return await self._get_users_by_telegram_id(int(telegram_id),
                                                         log_response=log_response)
