@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [3.11.0] — 2026-12-13
+
 Миграций БД нет. Стенд включается отдельно: `SANDBOX_MODE`, `SANDBOX_TELEGRAM_ID`,
 `SANDBOX_PANEL_USER_ID`.
 
