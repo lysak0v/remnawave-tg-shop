@@ -231,11 +231,9 @@ async def _initiate_yk_payment(
             await session.rollback()
             logging.exception("Failed to save YooKassa payment method preliminarily")
         try:
-            await payment_dal.update_payment_status_by_db_id(
-                session,
-                payment_db_id=db_payment_record.payment_id,
-                new_status=payment_response_yk.get("status", "pending"),
-                yk_payment_id=payment_response_yk.get("id"),
+            await payment_dal.link_yookassa_order(
+                session, db_payment_record.payment_id, payment_response_yk.get("id"),
+                payment_response_yk.get("status", "pending"),
             )
             if selected_method_internal_id is not None:
                 try:
@@ -297,14 +295,12 @@ async def _initiate_yk_payment(
                 logging.debug("Suppressed exception in bot/handlers/user/subscription/payments_yookassa.py: %s", exc)
         return True
 
-    if payment_response_yk and payment_method_id:
+    if payment_response_yk and payment_response_yk.get("id") and (
+            payment_method_id or payment_response_yk.get("status") == "succeeded"):
         status_to_store = payment_response_yk.get("status", "pending")
         try:
-            await payment_dal.update_payment_status_by_db_id(
-                session,
-                payment_db_id=db_payment_record.payment_id,
-                new_status=status_to_store,
-                yk_payment_id=payment_response_yk.get("id"),
+            await payment_dal.link_yookassa_order(
+                session, db_payment_record.payment_id, payment_response_yk.get("id"), status_to_store,
             )
             if selected_method_internal_id is not None:
                 try:
@@ -344,8 +340,8 @@ async def _initiate_yk_payment(
         return True
 
     try:
-        await payment_dal.update_payment_status_by_db_id(
-            session, db_payment_record.payment_id, "failed_creation"
+        await payment_dal.link_yookassa_order(
+            session, db_payment_record.payment_id, None, "failed_creation"
         )
         await session.commit()
     except Exception as e_db_fail_create:

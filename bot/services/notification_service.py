@@ -217,7 +217,8 @@ class NotificationService:
     async def notify_payment_received(self, user_id: int, amount: float, currency: str,
                                     months: int, payment_provider: str, 
                                     username: Optional[str] = None,
-                                    traffic_gb: Optional[float] = None):
+                                    traffic_gb: Optional[float] = None,
+                                    recovered_payment_id: Optional[int] = None):
         """Send notification about successful payment"""
         if not self.settings.LOG_PAYMENTS:
             return
@@ -263,6 +264,8 @@ class NotificationService:
                 timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             )
         
+        if recovered_payment_id is not None:
+            message += "\n" + _("log_yookassa_recovered", payment_id=recovered_payment_id)
         # Send to log channel
         profile_keyboard = self._build_profile_keyboard(_, user_id)
         await self._send_to_log_channel(message, reply_markup=profile_keyboard)

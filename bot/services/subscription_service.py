@@ -11,10 +11,14 @@ from db.dal import user_dal, subscription_dal, promo_code_dal, user_billing_dal,
 from bot.utils.date_utils import add_months
 from bot.utils.config_link import prepare_config_links
 from bot.utils.panel_description import merge_panel_description
-from db.models import User, Subscription
+from db.models import Payment, User, Subscription
 
 from config.settings import Settings
 from .panel_api_service import PanelApiService
+
+
+class UncertainActivation(Exception):
+    """An interrupted panel change cannot safely be inferred from current state."""
 
 
 class PanelUserLink(NamedTuple):
@@ -608,6 +612,7 @@ class SubscriptionService:
         payment_amount: float,
         payment_db_id: int,
         provider: str = "yookassa",
+        yookassa_order: Optional[Payment] = None,
     ) -> Optional[Dict[str, Any]]:
         """Activate or extend a traffic-based package instead of a time-based subscription."""
         db_user = await user_dal.get_user_by_id(session, user_id)
@@ -645,6 +650,10 @@ class SubscriptionService:
         final_end_date = far_future
         if active_sub and active_sub.end_date and active_sub.end_date > final_end_date:
             final_end_date = active_sub.end_date
+
+        if yookassa_order is not None:
+            await payment_dal.checkpoint_yookassa_activation(
+                session, yookassa_order, start_date, final_end_date, new_limit)
 
         await subscription_dal.deactivate_other_active_subscriptions(
             session, panel_user_id, panel_sub_link_id
@@ -758,6 +767,7 @@ class SubscriptionService:
         provider: str = "yookassa",
         sale_mode: str = "subscription",
         traffic_gb: Optional[float] = None,
+        yookassa_order: Optional[Payment] = None,
     ) -> Optional[Dict[str, Any]]:
 
         if sale_mode == "traffic" or getattr(self.settings, "traffic_sale_mode", False):
@@ -769,6 +779,7 @@ class SubscriptionService:
                 payment_amount=payment_amount,
                 payment_db_id=payment_db_id,
                 provider=provider,
+                yookassa_order=yookassa_order,
             )
 
         db_user = await user_dal.get_user_by_id(session, user_id)
@@ -778,7 +789,24 @@ class SubscriptionService:
             )
             return None
 
-        panel_link = await self._ensure_panel_user(session, user_id, db_user)
+        recovering = yookassa_order is not None and yookassa_order.yk_target_at is not None
+        if recovering:
+            # A recovery must be read-only on the panel, including user creation/linking.
+            if not db_user.panel_user_id:
+                raise UncertainActivation
+            panel = await self.panel_service.get_user_by_panel_id(db_user.panel_user_id)
+            if not panel or panel.get("error"):
+                return None
+            expiry = _parse_panel_datetime(panel.get("expireAt"))
+            target = yookassa_order.yk_target_at
+            if (not expiry or expiry != target.replace(microsecond=target.microsecond // 1000 * 1000)
+                    or str(panel.get("telegramId")) != str(user_id)
+                    or panel.get("id") != db_user.panel_user_id):
+                raise UncertainActivation
+            panel_link = PanelUserLink(db_user.panel_user_id, panel.get("subscriptionUuid") or panel.get("shortUuid"),
+                                       panel.get("shortUuid"), False, panel)
+        else:
+            panel_link = await self._ensure_panel_user(session, user_id, db_user)
         panel_user_id, panel_sub_link_id, panel_short_uuid, panel_user_created_now = panel_link[:4]
 
         if not panel_user_id or not panel_sub_link_id:
@@ -795,7 +823,7 @@ class SubscriptionService:
         current_active_sub = await subscription_dal.get_active_subscription_by_user_id(
             session, user_id, panel_user_id
         )
-        start_date = self._extension_base_for(
+        start_date = yookassa_order.yk_base_at if recovering else self._extension_base_for(
             user_id,
             panel_link,
             current_active_sub.end_date if current_active_sub else None,
@@ -817,28 +845,24 @@ class SubscriptionService:
             ):
                 applied_promo_bonus_days = promo_model.bonus_days or 0
                 duration_days_total += applied_promo_bonus_days
-
-                activation = await promo_code_dal.record_promo_activation(
-                    session,
-                    promo_code_id_from_payment,
-                    user_id,
-                    payment_id=payment_db_id,
-                )
-                if activation:
-                    await promo_code_dal.increment_promo_code_usage(
-                        session, promo_code_id_from_payment, allow_overflow=True
-                    )
-                else:
-                    logging.warning(
-                        f"Promo code {promo_code_id_from_payment} was already activated by user {user_id}, but bonus applied via payment {payment_db_id}."
-                    )
             else:
                 logging.warning(
                     f"Promo code ID {promo_code_id_from_payment} (from payment) not found or invalid."
                 )
                 promo_code_id_from_payment = None
 
-        final_end_date = start_date + timedelta(days=duration_days_total)
+        final_end_date = yookassa_order.yk_target_at if recovering else start_date + timedelta(days=duration_days_total)
+        if yookassa_order is not None and not recovering:
+            await payment_dal.checkpoint_yookassa_activation(session, yookassa_order, start_date, final_end_date)
+        if promo_code_id_from_payment:
+            activation = await promo_code_dal.record_promo_activation(
+                session, promo_code_id_from_payment, user_id, payment_id=payment_db_id)
+            if activation:
+                await promo_code_dal.increment_promo_code_usage(
+                    session, promo_code_id_from_payment, allow_overflow=True)
+            else:
+                logging.warning("Promo code %s was already activated by user %s (payment %s)",
+                                promo_code_id_from_payment, user_id, payment_db_id)
         await subscription_dal.deactivate_other_active_subscriptions(
             session, panel_user_id, panel_sub_link_id
         )
@@ -874,22 +898,23 @@ class SubscriptionService:
             )
             return None
 
-        panel_update_payload = self._build_panel_update_payload(
-            panel_user=panel_link.panel_user,
-            expire_at=final_end_date,
-            status="ACTIVE",
-            traffic_limit_bytes=self.settings.user_traffic_limit_bytes,
-        )
-        self._apply_panel_tag(
-            panel_update_payload, self.settings.PAID_USER_TAG, panel_link.panel_user
-        )
-        self._apply_profile_description(panel_update_payload, db_user, panel_link.panel_user)
-        if panel_user_is_disabled(panel_link.panel_user):
-            await self._notify_admin_paid_while_disabled(user_id, panel_user_id)
-
-        updated_panel_user = await self.panel_service.update_user_details_on_panel(
-            panel_user_id, panel_update_payload
-        )
+        updated_panel_user = panel_link.panel_user
+        if not recovering:
+            panel_update_payload = self._build_panel_update_payload(
+                panel_user=panel_link.panel_user,
+                expire_at=final_end_date,
+                status="ACTIVE",
+                traffic_limit_bytes=self.settings.user_traffic_limit_bytes,
+            )
+            self._apply_panel_tag(
+                panel_update_payload, self.settings.PAID_USER_TAG, panel_link.panel_user
+            )
+            self._apply_profile_description(panel_update_payload, db_user, panel_link.panel_user)
+            if panel_user_is_disabled(panel_link.panel_user):
+                await self._notify_admin_paid_while_disabled(user_id, panel_user_id)
+            updated_panel_user = await self.panel_service.update_user_details_on_panel(
+                panel_user_id, panel_update_payload
+            )
         if not updated_panel_user or updated_panel_user.get("error"):
             logging.warning(
                 f"Panel user details update FAILED for paid sub user {panel_user_id}. Response: {updated_panel_user}"

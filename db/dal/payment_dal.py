@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
@@ -6,7 +7,57 @@ from sqlalchemy.future import select
 from sqlalchemy import update, func, and_
 from sqlalchemy.orm import selectinload
 
-from db.models import Payment
+from db.models import Payment, User
+
+
+YK_PENDING = ("pending", "pending_yookassa", "waiting_for_capture")
+
+
+async def link_yookassa_order(session: AsyncSession, payment_id: int, provider_id: Optional[str],
+                              status: str) -> None:
+    """Only the fulfillment handler may set succeeded, even for an instant charge."""
+    if status not in ("waiting_for_capture", "canceled", "failed_creation"):
+        status = "pending"
+    await session.execute(
+        update(Payment)
+        .where(Payment.payment_id == payment_id, Payment.provider == "yookassa",
+               Payment.status == "pending_yookassa", Payment.yookassa_payment_id.is_(None),
+               Payment.provider_payment_id.is_(None))
+        .values(yookassa_payment_id=provider_id, status=status)
+    )
+
+
+async def lock_yookassa_order(session: AsyncSession, user_id: int, payment_id: int) -> Optional[Payment]:
+    # Serialize two different purchases by the same user as well as two deliveries.
+    await session.scalar(select(User.user_id).where(User.user_id == user_id).with_for_update())
+    return await session.scalar(
+        select(Payment).where(Payment.payment_id == payment_id, Payment.user_id == user_id,
+                              Payment.provider == "yookassa")
+        .with_for_update().execution_options(populate_existing=True)
+    )
+
+
+async def other_yookassa_activation(session: AsyncSession, order: Payment) -> bool:
+    return bool(await session.scalar(
+        select(Payment.payment_id).where(
+            Payment.provider == "yookassa", Payment.user_id == order.user_id,
+            Payment.payment_id != order.payment_id, Payment.status == "processing",
+        ).limit(1)
+    ))
+
+
+async def checkpoint_yookassa_activation(session: AsyncSession, order: Payment, start: datetime,
+                                         target: datetime, target_bytes: Optional[int] = None):
+    """Commit the claim before changing Remnawave; a rollback cannot undo its PATCH."""
+    order.yk_base_at = start
+    order.yk_target_at = target
+    order.yk_target_bytes = target_bytes
+    order.yk_next_check_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    user_id, payment_id = order.user_id, order.payment_id
+    await session.commit()
+    locked = await lock_yookassa_order(session, user_id, payment_id)
+    if not locked or locked.status != "processing" or locked.yk_review_at:
+        raise RuntimeError(f"Lost YooKassa claim for payment {payment_id}")
 
 
 async def reserve_renewal(session: AsyncSession, *, key: str, user_id: int, amount: float,
@@ -253,7 +304,7 @@ async def mark_provider_payment_processing_once(
             # YooKassa may keep authorized payments in waiting_for_capture
             # before reporting a final successful capture webhook.
             conditions.append(
-                Payment.status.in_(("waiting_for_capture", "pending", "pending_yookassa"))
+                Payment.status.in_(YK_PENDING)
             )
         else:
             conditions.append(Payment.status.like(f"{expected_status_prefix}%"))
@@ -472,6 +523,7 @@ async def get_due_receipts(session: AsyncSession, now, limit: int = 20) -> List[
         )
         .order_by(Payment.receipt_paid_at.asc().nulls_first(), Payment.payment_id.asc())
         .limit(limit)
+        .with_for_update(skip_locked=True)
     )
     return list((await session.execute(stmt)).scalars().all())
 
@@ -494,5 +546,5 @@ async def retry_pending_receipts_now(session: AsyncSession) -> int:
 
 
 async def get_payment_by_yookassa_id(session: AsyncSession, yookassa_payment_id: str) -> Optional[Payment]:
-    stmt = select(Payment).where(Payment.yookassa_payment_id == yookassa_payment_id)
+    stmt = select(Payment).where(Payment.yookassa_payment_id == yookassa_payment_id).with_for_update()
     return (await session.execute(stmt)).scalar_one_or_none()
