@@ -29,6 +29,7 @@ from bot.app.web.web_server import build_and_start_web_app
 from bot.routers import build_root_router
 
 from bot.services.yookassa_service import YooKassaService
+from bot.services.yookassa_reconciliation import YooKassaReconciliation
 from bot.services.panel_api_service import PanelApiService
 from bot.services.subscription_service import SubscriptionService
 from bot.services.referral_service import ReferralService
@@ -300,7 +301,10 @@ async def run_bot(settings_param: Settings):
 
     main_tasks.append(asyncio.create_task(web_server_task(), name="AIOHTTPServerTask"))
 
-    # Recurring billing moved to panel webhook (24h before expiry). No periodic task needed here.
+    if settings_param.YOOKASSA_RECONCILIATION_ENABLED and services["yookassa_service"].configured:
+        reconciliation = YooKassaReconciliation(
+            local_async_session_factory, bot, settings_param, i18n_instance, services)
+        main_tasks.append(asyncio.create_task(reconciliation.run(), name="YooKassaReconciliation"))
 
     receipt_service = services.get("receipt_service")
     if receipt_service and receipt_service.enabled:

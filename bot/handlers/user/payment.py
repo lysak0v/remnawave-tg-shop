@@ -1,7 +1,8 @@
 import logging
 import json
-from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Optional
 
 from aiohttp import web
 from aiogram import Bot
@@ -9,15 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from yookassa.domain.notification import WebhookNotification
-from yookassa.domain.models.amount import Amount as YooKassaAmount
 
 from db.dal import payment_dal, user_dal, user_billing_dal
 
 from bot.utils.device_display import parse_panel_time
 from bot.utils.subscription_view import days_text, format_date, utc_now_local
-from bot.services.subscription_service import SubscriptionService
+from bot.services.subscription_service import SubscriptionService, UncertainActivation
 from bot.services.referral_service import ReferralService
-from bot.services.panel_api_service import PanelApiService
 from bot.services.yookassa_service import YooKassaService
 from bot.services.lknpd_service import LknpdService
 from bot.services.receipt_service import ReceiptService
@@ -34,7 +33,6 @@ YOOKASSA_EVENT_PAYMENT_WAITING_FOR_CAPTURE = 'payment.waiting_for_capture'
 YOOKASSA_EVENT_REFUND_SUCCEEDED = 'refund.succeeded'
 
 
-
 def _paid_at(payment_info: dict) -> datetime:
     """When YooKassa captured the money (the receipt's operation time), else now."""
     captured = parse_panel_time(payment_info.get("captured_at"))
@@ -45,247 +43,107 @@ def _user_date(moment, lang: str) -> str:
     """End date as users read it ("18.03.2027", en "Mar 18, 2027") in the server's zone."""
     return format_date(moment, lang, utc_now_local().tzinfo)
 
-async def process_successful_payment(session: AsyncSession, bot: Bot,
-                                     payment_info_from_webhook: dict,
-                                     i18n: JsonI18n, settings: Settings,
-                                     panel_service: PanelApiService,
-                                     subscription_service: SubscriptionService,
-                                     referral_service: ReferralService,
-                                     yookassa_service: Optional[YooKassaService] = None,
-                                     lknpd_service: Optional[LknpdService] = None) -> bool:
-    metadata = payment_info_from_webhook.get("metadata", {})
-    user_id_str = metadata.get("user_id")
-    subscription_months_str = metadata.get("subscription_months")
-    traffic_gb_str = metadata.get("traffic_gb")
-    sale_mode = metadata.get("sale_mode") or ("traffic" if settings.traffic_sale_mode else "subscription")
-    promo_code_id_str = metadata.get("promo_code_id")
-    payment_db_id_str = metadata.get("payment_db_id")
-    auto_renew_subscription_id_str = metadata.get(
-        "auto_renew_for_subscription_id")
 
-    if (
-        not user_id_str
-        or (not subscription_months_str and not traffic_gb_str)
-        or not payment_db_id_str
-    ):
-        logging.error(
-            f"Missing crucial metadata for payment: {payment_info_from_webhook.get('id')}, metadata: {metadata}"
-        )
+async def flag_yookassa_review(session, order, bot, settings, i18n):
+    """Requires a locked order. Do not retry an ambiguous external operation."""
+    order.yk_review_at = datetime.now(timezone.utc)
+    await session.commit()
+    logging.warning("YooKassa order %s requires manual review (%s)", order.payment_id, order.status)
+    text = i18n.gettext(settings.DEFAULT_LANGUAGE, "log_yookassa_review",
+                        payment_id=order.payment_id, user_id=order.user_id, status=order.status)
+    await NotificationService(bot, settings, i18n).send_custom_notification(
+        text, to_admins=not settings.LOG_CHAT_ID)
+
+
+async def process_yookassa_payment(session: AsyncSession, bot: Bot, provider_payment_id: str,
+                                   i18n: JsonI18n, settings: Settings,
+                                   subscription_service: SubscriptionService,
+                                   referral_service: ReferralService,
+                                   yookassa_service: YooKassaService,
+                                   lknpd_service: Optional[LknpdService],
+                                   receipt_service: Optional[ReceiptService],
+                                   *, poll_order_id: Optional[int] = None, resume: bool = False) -> bool:
+    """Both sources supply only an ID. The provider determines the entitlement.
+
+    Owns its session. False requests a retry; closing the session rolls back any
+    unfinished work, but never a committed panel-operation checkpoint.
+    """
+    if not provider_payment_id or not yookassa_service or not yookassa_service.configured:
         return False
-
-    db_user = None
-    payment_before_update = None
-    try:
-        user_id = int(user_id_str)
-        subscription_months = float(subscription_months_str or 0)
-        traffic_amount_gb = float(traffic_gb_str) if traffic_gb_str else subscription_months
-        if not payment_db_id_str.isdigit():
-            logging.error(
-                "Invalid payment_db_id metadata for payment %s: %s",
-                payment_info_from_webhook.get("id"),
-                payment_db_id_str,
-            )
+    info = await yookassa_service.get_payment_info(provider_payment_id)
+    if not info or info.get("id") != provider_payment_id:
+        return False
+    metadata = info.get("metadata") or {}
+    if metadata.get("bind_only") == "1":
+        return True
+    if info.get("test_mode") is not settings.SANDBOX_MODE:
+        logging.error("YooKassa test/live mode mismatch for %s", provider_payment_id)
+        return False
+    if info.get("status") not in ("succeeded", "canceled"):
+        return False
+    if info["status"] == "succeeded" and info.get("paid") is not True:
+        return False
+    if not all(str(metadata.get(k)).isdigit() for k in ("user_id", "payment_db_id")):
+        logging.error("Missing YooKassa order metadata for %s", provider_payment_id)
+        return False
+    user_id, payment_db_id = int(metadata["user_id"]), int(metadata["payment_db_id"])
+    if poll_order_id is not None and poll_order_id != payment_db_id:
+        return False
+    order = await payment_dal.lock_yookassa_order(session, user_id, payment_db_id)
+    if not order or any(link and link != provider_payment_id for link in
+                        (order.provider_payment_id, order.yookassa_payment_id)):
+        logging.error("YooKassa order mismatch for %s", provider_payment_id)
+        return False
+    if order.status in ("succeeded", "canceled") or order.yk_review_at:
+        return True
+    db_user = await user_dal.get_user_by_id(session, user_id)
+    if info["status"] == "canceled":
+        if order.status not in payment_dal.YK_PENDING:
             return False
-        payment_db_id = int(payment_db_id_str)
-        is_auto_renew = bool(auto_renew_subscription_id_str and sale_mode != "traffic")
-        promo_code_id = int(
-            promo_code_id_str
-        ) if promo_code_id_str and promo_code_id_str.isdigit() else None
-
-        amount_data = payment_info_from_webhook.get("amount", {})
-        payment_value = float(amount_data.get("value", 0.0))
-        yk_payment_id_from_hook = payment_info_from_webhook.get("id")
-
-        payment_record = await payment_dal.get_payment_by_db_id(session, payment_db_id)
-        if not payment_record:
-            logging.error(
-                f"Payment record {payment_db_id} not found for YK ID {yk_payment_id_from_hook}."
-            )
+        order.yookassa_payment_id = provider_payment_id
+        order.status = "canceled"
+        await session.commit()
+        await bot.send_message(user_id, i18n.gettext(db_user.language_code or settings.DEFAULT_LANGUAGE,
+                                                     "payment_failed"))
+        return True
+    subscription_months = float(metadata.get("subscription_months") or 0)
+    traffic_amount_gb = float(metadata.get("traffic_gb") or subscription_months)
+    sale_mode = metadata.get("sale_mode") or "subscription"
+    payment_value = order.amount
+    if (Decimal(str(info["amount_value"])) != Decimal(str(payment_value)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+            or info["amount_currency"] != order.currency
+            or sale_mode != ("traffic" if settings.traffic_sale_mode else "subscription")
+            or (sale_mode == "subscription" and
+                (subscription_months <= 0 or subscription_months != order.subscription_duration_months))
+            or (sale_mode == "traffic" and
+                (traffic_amount_gb <= 0 or int(traffic_amount_gb) != order.subscription_duration_months))):
+        logging.error("YooKassa amount or product mismatch for order %s", payment_db_id)
+        await flag_yookassa_review(session, order, bot, settings, i18n)
+        return True
+    if Decimal(str(info.get("refunded_amount") or 0)) != 0:
+        await flag_yookassa_review(session, order, bot, settings, i18n)
+        return True
+    if await payment_dal.other_yookassa_activation(session, order):
+        return False
+    is_auto_renew = bool(metadata.get("auto_renew_for_subscription_id") and sale_mode != "traffic")
+    promo_code_id = int(metadata["promo_code_id"]) if metadata.get("promo_code_id") else None
+    if order.status == "processing":
+        # Only a delayed check of an interrupted PATCH can resume, not a racing webhook.
+        if not resume:
             return False
-        if payment_record.user_id != user_id:
-            logging.error(
-                "Payment ownership mismatch for payment %s: metadata user_id=%s, db user_id=%s",
-                payment_db_id,
-                user_id,
-                payment_record.user_id,
-            )
-            return False
-
-        # Provider-backed verification (defense-in-depth): verify actual YooKassa payment state
-        if yk_payment_id_from_hook and yookassa_service and yookassa_service.configured:
-            provider_payment_info = await yookassa_service.get_payment_info(yk_payment_id_from_hook)
-            if not provider_payment_info:
-                logging.error(
-                    "YooKassa webhook verification failed: payment %s not found via provider API",
-                    yk_payment_id_from_hook,
-                )
-                return False
-
-            provider_status = str(provider_payment_info.get("status") or "")
-            provider_paid = bool(provider_payment_info.get("paid"))
-            if provider_status != "succeeded" or not provider_paid:
-                logging.error(
-                    "YooKassa webhook verification failed: payment %s status/paid mismatch (status=%s, paid=%s)",
-                    yk_payment_id_from_hook,
-                    provider_status,
-                    provider_paid,
-                )
-                return False
-
-            provider_metadata_raw = provider_payment_info.get("metadata") or {}
-            provider_metadata = provider_metadata_raw if isinstance(provider_metadata_raw, dict) else {}
-            if str(provider_metadata.get("user_id") or "") != str(user_id):
-                logging.error(
-                    "YooKassa webhook verification failed: user_id mismatch for payment %s (provider=%s, expected=%s)",
-                    yk_payment_id_from_hook,
-                    provider_metadata.get("user_id"),
-                    user_id,
-                )
-                return False
-            provider_payment_db_id = str(provider_metadata.get("payment_db_id") or "").strip()
-            if provider_payment_db_id != str(payment_db_id):
-                logging.error(
-                    "YooKassa webhook verification failed: payment_db_id mismatch for payment %s (provider=%s, expected=%s)",
-                    yk_payment_id_from_hook,
-                    provider_metadata.get("payment_db_id"),
-                    payment_db_id,
-                )
-                return False
-
-            try:
-                provider_amount = float(provider_payment_info.get("amount_value") or 0.0)
-                if round(provider_amount, 2) != round(payment_value, 2):
-                    logging.error(
-                        "YooKassa webhook verification failed: amount mismatch for payment %s (payload %.2f vs provider %.2f)",
-                        yk_payment_id_from_hook,
-                        payment_value,
-                        provider_amount,
-                    )
-                    return False
-                if payment_record and round(float(payment_record.amount), 2) != round(provider_amount, 2):
-                    logging.error(
-                        "YooKassa webhook verification failed: DB amount mismatch for payment %s (db %.2f vs provider %.2f)",
-                        payment_record.payment_id,
-                        float(payment_record.amount),
-                        provider_amount,
-                    )
-                    return False
-                provider_currency = str(provider_payment_info.get("amount_currency") or "").upper()
-                if payment_record and provider_currency and str(payment_record.currency or "").upper() != provider_currency:
-                    logging.error(
-                        "YooKassa webhook verification failed: currency mismatch for payment %s (db=%s, provider=%s)",
-                        payment_record.payment_id,
-                        payment_record.currency,
-                        provider_currency,
-                    )
-                    return False
-            except Exception as e_amount_verify:
-                logging.error(
-                    "YooKassa webhook verification failed for payment %s: cannot validate amount (%s)",
-                    yk_payment_id_from_hook,
-                    e_amount_verify,
-                )
-                return False
-
-        if payment_record and payment_record.status == "succeeded":
-            logging.info(
-                f"Skipping duplicate YooKassa webhook for payment {payment_db_id} (YK: {yk_payment_id_from_hook})."
-            )
+        if (not order.yk_target_at or not order.yk_base_at or db_user.referred_by_id
+                or promo_code_id or order.promo_code_id or order.yk_target_bytes is not None):
+            await flag_yookassa_review(session, order, bot, settings, i18n)
             return True
-
-        db_user = await user_dal.get_user_by_id(session, user_id)
-        if not db_user:
-            logging.error(
-                f"User {user_id} not found in DB during successful payment processing for YK ID {payment_info_from_webhook.get('id')}. Payment record {payment_db_id}."
-            )
-
-            await payment_dal.update_payment_status_by_db_id(
-                session, payment_db_id, "failed_user_not_found",
-                payment_info_from_webhook.get("id"))
-
-            return False
-
-    except (TypeError, ValueError) as e:
-        logging.error(
-            f"Invalid metadata format for payment processing: {metadata} - {e}"
-        )
-
-        if payment_db_id_str and payment_db_id_str.isdigit():
-            try:
-                await payment_dal.update_payment_status_by_db_id(
-                    session, int(payment_db_id_str), "failed_metadata_error",
-                    payment_info_from_webhook.get("id"))
-            except Exception as e_upd:
-                logging.error(
-                    f"Failed to update payment status after metadata error: {e_upd}"
-                )
+    elif not await payment_dal.mark_provider_payment_processing_once(
+            session, payment_db_id, provider_payment_id, expected_status_prefix="pending"):
         return False
-
+    order.yookassa_payment_id = provider_payment_id
     try:
-        yk_payment_id_from_hook = payment_info_from_webhook.get("id")
-        provider_payment_id = str(yk_payment_id_from_hook or "").strip()
-        if not provider_payment_id:
-            raise ValueError(
-                f"Missing provider payment id in successful YooKassa webhook for payment {payment_db_id}"
-            )
-
-        if payment_db_id is not None:
-            payment_before_update = await payment_dal.get_payment_by_db_id(
-                session,
-                payment_db_id,
-            )
-            if payment_before_update and payment_before_update.status == "succeeded":
-                logging.info(
-                    "YooKassa webhook ignored: payment %s already succeeded (db_id=%s)",
-                    yk_payment_id_from_hook,
-                    payment_db_id,
-                )
-                return True
-
-        claimed_for_processing = await payment_dal.mark_provider_payment_processing_once(
-            session,
-            payment_db_id,
-            provider_payment_id,
-            expected_status_prefix="pending",
-        )
-        if not claimed_for_processing:
-            payment_after_claim = await payment_dal.get_payment_by_db_id(
-                session,
-                payment_db_id,
-            )
-            if payment_after_claim and payment_after_claim.status == "succeeded":
-                logging.info(
-                    "YooKassa webhook ignored: payment %s already succeeded after claim attempt",
-                    payment_db_id,
-                )
-                return True
-
-            # Another transaction is processing this payment now.
-            if payment_after_claim and payment_after_claim.status == "processing":
-                logging.info(
-                    "YooKassa webhook: payment %s is already being processed by another worker",
-                    payment_db_id,
-                )
-                return False
-
-            logging.warning(
-                "YooKassa webhook: payment %s cannot be claimed for processing (status=%s)",
-                payment_db_id,
-                payment_after_claim.status if payment_after_claim else None,
-            )
-            return False
-
-        should_send_lknpd_receipt = bool(
-            lknpd_service
-            and lknpd_service.configured
-            and payment_info_from_webhook.get("paid") is True
-            and payment_info_from_webhook.get("status") == "succeeded"
-            and payment_before_update
-            and payment_before_update.status != "succeeded"
-        )
+        should_send_lknpd_receipt = bool(lknpd_service and lknpd_service.configured)
         # Try to capture and save payment method for future charges if available
         try:
-            payment_method = payment_info_from_webhook.get("payment_method")
+            payment_method = info.get("payment_method")
             if settings.yookassa_autopayments_active and isinstance(payment_method, dict) and payment_method.get("saved", False):
                 pm_id = payment_method.get("id")
                 pm_type = payment_method.get("type")
@@ -344,34 +202,13 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
                 provider="yookassa",
                 sale_mode=sale_mode,
                 traffic_gb=traffic_amount_gb if sale_mode == "traffic" else None,
+                yookassa_order=order,
             )
-        except Exception:
-            previous_status = payment_before_update.status if payment_before_update else "pending_yookassa"
-            await payment_dal.rollback_provider_payment_processing(
-                session,
-                payment_db_id,
-                rollback_status=previous_status,
-                provider_payment_id=provider_payment_id,
-            )
-            logging.exception(
-                "Failed to activate subscription for payment %s; rolled back payment status for retry",
-                payment_db_id,
-            )
+        except UncertainActivation:
+            await flag_yookassa_review(session, order, bot, settings, i18n)
+            return True
+        if not activation_details or not activation_details.get("end_date"):
             return False
-
-        if not activation_details or not activation_details.get('end_date'):
-            logging.error(
-                f"Failed to activate subscription for user {user_id} after payment {yk_payment_id_from_hook}"
-            )
-            previous_status = payment_before_update.status if payment_before_update else "pending_yookassa"
-            await payment_dal.rollback_provider_payment_processing(
-                session,
-                payment_db_id,
-                rollback_status=previous_status,
-                provider_payment_id=provider_payment_id,
-            )
-            return False
-
         marked = await payment_dal.mark_provider_payment_succeeded_once(
             session,
             payment_db_id,
@@ -414,7 +251,7 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
             str(int(traffic_amount_gb)) if float(traffic_amount_gb).is_integer() else f"{traffic_amount_gb:g}"
         )
         if should_send_lknpd_receipt:
-            receipt_item_name = payment_info_from_webhook.get("description")
+            receipt_item_name = info.get("description")
             if not receipt_item_name:
                 if sale_mode == "traffic":
                     receipt_item_name = settings.LKNPD_RECEIPT_NAME_TRAFFIC.format(gb=traffic_label)
@@ -423,8 +260,12 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
             # Sent by the receipt worker right after commit and retried while LKNPD is down.
             await payment_dal.mark_receipt_pending(
                 session, payment_db_id, item_name=receipt_item_name,
-                paid_at=_paid_at(payment_info_from_webhook),
+                paid_at=_paid_at(info),
             )
+
+        await session.commit()
+        if receipt_service and should_send_lknpd_receipt:
+            receipt_service.kick()
 
         config_link_display, connect_button_url = await prepare_config_links(
             settings, activation_details.get("subscription_url") if activation_details else None
@@ -520,14 +361,14 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
         # Send notification about payment
         try:
             notification_service = NotificationService(bot, settings, i18n)
-            user = await user_dal.get_user_by_id(session, user_id)
             await notification_service.notify_payment_received(
                 user_id=user_id,
                 amount=payment_value,
-                currency="RUB",
+                currency=order.currency,
                 months=int(subscription_months) if sale_mode != "traffic" else 0,
-                payment_provider="yookassa",  # This is specifically for YooKassa webhook
-                username=user.username if user else None,
+                payment_provider="yookassa",
+                username=db_user.username,
+                recovered_payment_id=poll_order_id,
                 traffic_gb=traffic_amount_gb if sale_mode == "traffic" else None,
             )
         except Exception as e:
@@ -537,60 +378,9 @@ async def process_successful_payment(session: AsyncSession, bot: Bot,
 
     except Exception as e_process:
         logging.error(
-            f"Error during process_successful_payment main try block for user {user_id}: {e_process}",
+            f"Error processing YooKassa order {payment_db_id} for user {user_id}: {e_process}",
             exc_info=True)
 
-        raise
-
-
-async def process_cancelled_payment(session: AsyncSession, bot: Bot,
-                                    payment_info_from_webhook: dict,
-                                    i18n: JsonI18n, settings: Settings):
-
-    metadata = payment_info_from_webhook.get("metadata", {})
-    user_id_str = metadata.get("user_id")
-    payment_db_id_str = metadata.get("payment_db_id")
-
-    if not user_id_str or not payment_db_id_str:
-        logging.warning(
-            f"Missing metadata in cancelled payment webhook: {payment_info_from_webhook.get('id')}"
-        )
-        return
-    try:
-        user_id = int(user_id_str)
-        payment_db_id = int(payment_db_id_str)
-    except ValueError:
-        logging.error(
-            f"Invalid metadata in cancelled payment webhook: {metadata}")
-        return
-
-    try:
-        updated_payment = await payment_dal.update_payment_status_by_db_id(
-            session,
-            payment_db_id=payment_db_id,
-            new_status=payment_info_from_webhook.get("status", "canceled"),
-            yk_payment_id=payment_info_from_webhook.get("id"))
-
-        if updated_payment:
-            logging.info(
-                f"Payment {payment_db_id} (YK: {payment_info_from_webhook.get('id')}) status updated to cancelled for user {user_id}."
-            )
-        else:
-            logging.warning(
-                f"Could not find payment record {payment_db_id} to update status to cancelled for user {user_id}."
-            )
-
-        db_user = await user_dal.get_user_by_id(session, user_id)
-        user_lang = settings.DEFAULT_LANGUAGE
-        if db_user and db_user.language_code: user_lang = db_user.language_code
-
-        _ = lambda key, **kwargs: i18n.gettext(user_lang, key, **kwargs)
-        await bot.send_message(user_id, _("payment_failed"))
-
-    except Exception as e_process_cancel:
-        logging.error(
-            f"Error processing cancelled payment for user {user_id}, payment_db_id {payment_db_id}: {e_process_cancel}",
-            exc_info=True)
         raise
 
 
@@ -616,7 +406,6 @@ async def yookassa_webhook_route(request: web.Request):
         bot: Bot = request.app['bot']
         i18n_instance: JsonI18n = request.app['i18n']
         settings: Settings = request.app['settings']
-        panel_service: PanelApiService = request.app['panel_service']
         yookassa_service: Optional[YooKassaService] = request.app.get('yookassa_service')
         subscription_service: SubscriptionService = request.app[
             'subscription_service']
@@ -653,196 +442,21 @@ async def yookassa_webhook_route(request: web.Request):
             return await _handle_refund_notification(
                 payment_data_from_notification, yookassa_service, receipt_service, async_session_factory)
 
-        if not payment_data_from_notification or not hasattr(
-                payment_data_from_notification,
-                'metadata') or payment_data_from_notification.metadata is None:
-            logging.error(
-                f"YooKassa webhook payment {payment_data_from_notification.id} lacks metadata. Cannot process."
-            )
-            return web.Response(status=200, text="yookassa_missing_metadata")
-
-        # Safely extract payment_method details (SDK objects may not have to_dict)
-        pm_obj = getattr(payment_data_from_notification, 'payment_method', None)
-        pm_dict = None
-        if pm_obj is not None:
-            try:
-                card_obj = getattr(pm_obj, 'card', None)
-                pm_dict = {
-                    "id": getattr(pm_obj, 'id', None),
-                    "type": getattr(pm_obj, 'type', None),
-                    "saved": bool(getattr(pm_obj, 'saved', False)),
-                    "title": getattr(pm_obj, 'title', None),
-                    "account_number": (
-                        getattr(pm_obj, 'account_number', None)
-                        if hasattr(pm_obj, 'account_number') else (
-                            getattr(pm_obj, 'account', None)
-                            if hasattr(pm_obj, 'account') else None
-                        )
-                    ),
-                    "card": (
-                        {
-                            "first6": getattr(card_obj, 'first6', None),
-                            "last4": getattr(card_obj, 'last4', None),
-                            "expiry_month": getattr(card_obj, 'expiry_month', None),
-                            "expiry_year": getattr(card_obj, 'expiry_year', None),
-                            "card_type": getattr(card_obj, 'card_type', None),
-                        }
-                        if card_obj is not None
-                        else None
-                    ),
-                }
-            except Exception:
-                logging.exception("Failed to serialize YooKassa payment_method from webhook")
-                pm_dict = None
-
-        payment_dict_for_processing = {
-            "id":
-            str(payment_data_from_notification.id),
-            "status":
-            str(payment_data_from_notification.status),
-            "paid":
-            bool(payment_data_from_notification.paid),
-            "amount": {
-                "value": str(payment_data_from_notification.amount.value),
-                "currency": str(payment_data_from_notification.amount.currency)
-            } if payment_data_from_notification.amount else {},
-            "metadata":
-            dict(payment_data_from_notification.metadata),
-            "description":
-            str(payment_data_from_notification.description)
-            if payment_data_from_notification.description else None,
-            "payment_method": pm_dict,
-            "captured_at": str(payment_data_from_notification.captured_at)
-            if getattr(payment_data_from_notification, "captured_at", None) else None,
-        }
-
+        provider_id = str(payment_data_from_notification.id or "")
         async with async_session_factory() as session:
             try:
-                # Defense-in-depth: for state mutations beyond succeeded, verify against provider API.
-                if notification_object.event in {
-                    YOOKASSA_EVENT_PAYMENT_CANCELED,
-                    YOOKASSA_EVENT_PAYMENT_WAITING_FOR_CAPTURE,
-                }:
-                    if not yookassa_service or not yookassa_service.configured:
-                        logging.critical(
-                            "YooKassa webhook rejected: verification service is not configured for event %s (payment_id=%s)",
-                            notification_object.event,
-                            payment_dict_for_processing.get("id"),
-                        )
-                        return web.Response(status=503, text="yookassa_verification_required")
-
-                    provider_payment_info = await yookassa_service.get_payment_info(
-                        payment_dict_for_processing.get("id")
-                    )
-                    if not provider_payment_info:
-                        logging.error(
-                            "YooKassa webhook verification failed: payment %s not found via provider API",
-                            payment_dict_for_processing.get("id"),
-                        )
-                        return web.Response(status=503, text="yookassa_verification_failed")
-
-                    provider_status = str(provider_payment_info.get("status") or "")
-                    provider_paid = bool(provider_payment_info.get("paid"))
-                    provider_metadata_raw = provider_payment_info.get("metadata") or {}
-                    provider_metadata = provider_metadata_raw if isinstance(provider_metadata_raw, dict) else {}
-
-                    payment_dict_for_processing["status"] = provider_status or payment_dict_for_processing.get("status")
-                    payment_dict_for_processing["paid"] = provider_paid
-                    payment_dict_for_processing["metadata"] = dict(provider_metadata)
-
-                    provider_amount_value = provider_payment_info.get("amount_value")
-                    provider_amount_currency = provider_payment_info.get("amount_currency")
-                    if provider_amount_value is not None and provider_amount_currency:
-                        payment_dict_for_processing["amount"] = {
-                            "value": str(provider_amount_value),
-                            "currency": str(provider_amount_currency),
-                        }
-
-                    provider_pm = provider_payment_info.get("payment_method")
-                    if isinstance(provider_pm, dict) and provider_pm.get("id"):
-                        # Use provider payment_method as authoritative.
-                        payment_dict_for_processing["payment_method"] = provider_pm
-
-                if notification_object.event == YOOKASSA_EVENT_PAYMENT_SUCCEEDED:
-                    if not yookassa_service or not yookassa_service.configured:
-                        logging.critical(
-                            "YooKassa webhook rejected: verification service is not configured for succeeded event (payment_id=%s)",
-                            payment_dict_for_processing.get("id"),
-                        )
-                        return web.Response(status=503, text="yookassa_verification_required")
-
-                    if payment_dict_for_processing.get(
-                            "paid") and payment_dict_for_processing.get(
-                                "status") == "succeeded":
-                        processed = await process_successful_payment(
-                            session, bot, payment_dict_for_processing,
-                            i18n_instance, settings, panel_service,
-                            subscription_service, referral_service,
-                            yookassa_service,
-                            lknpd_service)
-                        if not processed:
-                            metadata_for_result = payment_dict_for_processing.get("metadata") or {}
-                            payment_db_id_raw = metadata_for_result.get("payment_db_id")
-                            payment_db_id_for_check = None
-                            if isinstance(payment_db_id_raw, int):
-                                payment_db_id_for_check = payment_db_id_raw
-                            elif isinstance(payment_db_id_raw, str) and payment_db_id_raw.isdigit():
-                                payment_db_id_for_check = int(payment_db_id_raw)
-
-                            terminal_failure_recorded = False
-                            if payment_db_id_for_check is not None:
-                                payment_after_processing = await payment_dal.get_payment_by_db_id(
-                                    session,
-                                    payment_db_id_for_check,
-                                )
-                                terminal_failure_recorded = bool(
-                                    payment_after_processing
-                                    and isinstance(payment_after_processing.status, str)
-                                    and payment_after_processing.status.startswith("failed")
-                                )
-
-                            if terminal_failure_recorded:
-                                try:
-                                    await session.commit()
-                                except Exception:
-                                    await session.rollback()
-                                    logging.exception(
-                                        "Failed to commit failure status for YooKassa payment %s",
-                                        payment_dict_for_processing.get("id"),
-                                    )
-                                    return web.Response(status=503, text="yookassa_processing_failed_retry")
-                                return web.Response(status=200, text="ok")
-
-                            await session.rollback()
-                            logging.warning(
-                                "YooKassa payment %s processing returned non-terminal failure; responding 503 for retry",
-                                payment_dict_for_processing.get("id"),
-                            )
-                            return web.Response(status=503, text="yookassa_processing_failed_retry")
-                        await session.commit()
-                        if receipt_service:
-                            receipt_service.kick()
-                    else:
-                        logging.warning(
-                            f"Payment Succeeded event for {payment_dict_for_processing.get('id')} "
-                            f"but data not as expected: status='{payment_dict_for_processing.get('status')}', "
-                            f"paid='{payment_dict_for_processing.get('paid')}'"
-                        )
-                        await session.rollback()
-                        return web.Response(status=503, text="yookassa_invalid_succeeded_payload")
-                elif notification_object.event == YOOKASSA_EVENT_PAYMENT_CANCELED:
-                    if payment_dict_for_processing.get("status") not in {"canceled", "cancelled"}:
-                        logging.error(
-                            "YooKassa webhook rejected: canceled event status mismatch for payment %s (status=%s)",
-                            payment_dict_for_processing.get("id"),
-                            payment_dict_for_processing.get("status"),
-                        )
-                        return web.Response(status=503, text="yookassa_invalid_canceled_payload")
-                    await process_cancelled_payment(
-                        session, bot, payment_dict_for_processing,
-                        i18n_instance, settings)
-                    await session.commit()
+                if notification_object.event in (YOOKASSA_EVENT_PAYMENT_SUCCEEDED,
+                                                 YOOKASSA_EVENT_PAYMENT_CANCELED):
+                    processed = await process_yookassa_payment(
+                        session, bot, provider_id, i18n_instance, settings, subscription_service,
+                        referral_service, yookassa_service, lknpd_service, receipt_service)
+                    if not processed:
+                        return web.Response(status=503, text="yookassa_processing_failed_retry")
                 elif notification_object.event == YOOKASSA_EVENT_PAYMENT_WAITING_FOR_CAPTURE:
+                    payment_dict_for_processing = (await yookassa_service.get_payment_info(provider_id)
+                                                   if yookassa_service and provider_id else None)
+                    if not payment_dict_for_processing:
+                        return web.Response(status=503, text="yookassa_verification_failed")
                     # Bind-only flow: save method and cancel auth if metadata has bind_only
                     metadata = payment_dict_for_processing.get("metadata", {}) or {}
                     if settings.yookassa_autopayments_active and metadata.get("bind_only") == "1":
@@ -939,7 +553,7 @@ async def yookassa_webhook_route(request: web.Request):
                 await session.rollback()
                 logging.error(
                     f"Error processing YooKassa webhook event '{notification_object.event}' "
-                    f"for YK Payment ID {payment_dict_for_processing.get('id')} in DB transaction: {e_webhook_db_processing}",
+                    f"for YK Payment ID {provider_id} in DB transaction: {e_webhook_db_processing}",
                     exc_info=True)
                 return web.Response(
                     status=503, text="yookassa_processing_error_retry")

@@ -157,6 +157,7 @@ class Settings(BaseSettings):
     )
 
     YOOKASSA_ENABLED: bool = Field(default=True)
+    YOOKASSA_RECONCILIATION_ENABLED: bool = True
     STARS_ENABLED: bool = Field(default=True)
     STARS_PROVIDER_TOKEN: Optional[str] = Field(
         default="",

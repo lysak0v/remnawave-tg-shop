@@ -276,6 +276,9 @@ class YooKassaService:
                         "type": pm_type,
                         "title": pm_title,
                         "card_last4": last4_val,
+                        "saved": bool(getattr(pm, "saved", False)),
+                        "account_number": account_number,
+                        "card": {"last4": last4_val, "card_type": getattr(card_obj, "card_type", None)},
                     }
                 return {
                     "id": payment_info_yk.id,
@@ -286,6 +289,7 @@ class YooKassaService:
                     "metadata": payment_info_yk.metadata,
                     "description": payment_info_yk.description,
                     "refundable": payment_info_yk.refundable,
+                    "refunded_amount": getattr(getattr(payment_info_yk, "refunded_amount", None), "value", 0),
                     "created_at": payment_info_yk.created_at.isoformat() if hasattr(
                         payment_info_yk.created_at, 'isoformat') else str(payment_info_yk.created_at),
                     "captured_at": payment_info_yk.captured_at.isoformat() if getattr(payment_info_yk, 'captured_at', None) and hasattr(payment_info_yk.captured_at, 'isoformat') else None,
