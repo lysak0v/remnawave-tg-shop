@@ -263,13 +263,15 @@ async def test_two_receipt_workers_and_late_webhook(shop, settings):
     assert (await s.read(pid)).receipt_uuid == "receipt-id"
 
 
-async def test_refund_from_sdk_prevents_fulfillment(shop, settings, monkeypatch):
+@pytest.mark.parametrize("refunded", ["0.00", "1799.00"])
+async def test_sdk_capture_time_and_refund(shop, settings, monkeypatch, refunded):
     s = shop
     pid, key = await s.add_order()
     response = PaymentResponse({
         "id": key, "status": "succeeded", "paid": True, "test": False,
         "amount": {"value": "1799.00", "currency": "RUB"},
-        "refunded_amount": {"value": "1799.00", "currency": "RUB"},
+        "refunded_amount": {"value": refunded, "currency": "RUB"},
+        "captured_at": "2026-12-15T08:45:19.254Z",
         "metadata": s.responses[key]["metadata"], "created_at": s.now.isoformat(),
     })
     monkeypatch.setattr("bot.services.yookassa_service.YooKassaPayment.find_one", lambda _: response)
@@ -277,6 +279,11 @@ async def test_refund_from_sdk_prevents_fulfillment(shop, settings, monkeypatch)
     api.configured = True
     s.worker.services["yookassa_service"] = api
     await s.worker.process(s.now)
-    assert (await s.read(pid)).yk_review_at
-    s.panel.update_user_details_on_panel.assert_not_awaited()
-    s.notifications.send_custom_notification.assert_awaited_once()
+    payment = await s.read(pid)
+    if refunded == "0.00":
+        assert payment.status == "succeeded"
+        assert payment.receipt_paid_at == datetime(2026, 12, 15, 8, 45, 19, 254000, tzinfo=timezone.utc)
+    else:
+        assert payment.yk_review_at
+        s.panel.update_user_details_on_panel.assert_not_awaited()
+        s.notifications.send_custom_notification.assert_awaited_once()
