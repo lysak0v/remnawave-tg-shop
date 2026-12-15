@@ -131,6 +131,13 @@ class Payment(Base):
     receipt_next_attempt_at = Column(DateTime(timezone=True), nullable=True)
     receipt_alerted_at = Column(DateTime(timezone=True), nullable=True)
 
+    # Durable YooKassa delivery intent. A lost panel response must not add another period.
+    yk_next_check_at = Column(DateTime(timezone=True))
+    yk_review_at = Column(DateTime(timezone=True))
+    yk_base_at = Column(DateTime(timezone=True))
+    yk_target_at = Column(DateTime(timezone=True))
+    yk_target_bytes = Column(BigInteger)
+
     user = relationship("User", back_populates="payments")
     promo_code_used = relationship("PromoCode",
                                    back_populates="payments_where_used")
