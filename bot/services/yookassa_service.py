@@ -292,7 +292,8 @@ class YooKassaService:
                     "refunded_amount": getattr(getattr(payment_info_yk, "refunded_amount", None), "value", 0),
                     "created_at": payment_info_yk.created_at.isoformat() if hasattr(
                         payment_info_yk.created_at, 'isoformat') else str(payment_info_yk.created_at),
-                    "captured_at": payment_info_yk.captured_at.isoformat() if getattr(payment_info_yk, 'captured_at', None) and hasattr(payment_info_yk.captured_at, 'isoformat') else None,
+                    # The SDK also returns RFC 3339 strings. Keep the capture time on delayed delivery.
+                    "captured_at": str(payment_info_yk.captured_at) if payment_info_yk.captured_at else None,
                     "payment_method": pm_payload,
                     "test_mode": getattr(payment_info_yk, 'test', None),
                 }
